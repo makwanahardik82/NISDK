@@ -20,32 +20,7 @@ import Foundation
     required public init(from decoder: Decoder) throws {
         let paymentTypesContainer = try decoder.container(keyedBy: PaymentMethodsCodingKeys.self)
 
-        if var cardContainer = try? paymentTypesContainer.nestedUnkeyedContainer(forKey: .card) {
-            var providers: [CardProvider] = []
-            while !cardContainer.isAtEnd {
-                if let provider = try? cardContainer.decode(CardProvider.self) {
-                    providers.append(provider)
-                } else {
-                    _ = try? cardContainer.decode(String.self)
-                }
-            }
-            card = providers
-        } else {
-            card = []
-        }
-
-        if var walletContainer = try? paymentTypesContainer.nestedUnkeyedContainer(forKey: .wallet) {
-            var providers: [WalletProvider] = []
-            while !walletContainer.isAtEnd {
-                if let provider = try? walletContainer.decode(WalletProvider.self) {
-                    providers.append(provider)
-                } else {
-                    _ = try? walletContainer.decode(String.self)
-                }
-            }
-            wallet = providers
-        } else {
-            wallet = []
-        }
+        card = try paymentTypesContainer.decodeIfPresent([CardProvider].self, forKey: .card) ?? []
+        wallet = try paymentTypesContainer.decodeIfPresent([WalletProvider].self, forKey: .wallet) ?? []
     }
 }

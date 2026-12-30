@@ -7,7 +7,6 @@
 //
 
 import UIKit
-import Foundation
 
 class SavedCardViewController: UIViewController, UITextFieldDelegate {
     // data properties
@@ -22,73 +21,58 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
     var allowedCardProviders: [CardProvider]?
     let payButton: UIButton = {
         let payButton = UIButton()
-        payButton.accessibilityIdentifier = "sdk_savedcard_button_pay"
         payButton.backgroundColor = NISdk.sharedInstance.niSdkColors.payButtonBackgroundColor
         payButton.setTitleColor(NISdk.sharedInstance.niSdkColors.payButtonTitleColor, for: .normal)
         payButton.titleLabel?.font = UIFont.systemFont(ofSize: 20, weight: .medium)
         payButton.setTitleColor(NISdk.sharedInstance.niSdkColors.payButtonTitleColorHighlighted, for: .highlighted)
+        payButton.setTitleColor(NISdk.sharedInstance.niSdkColors.titleColorForPayButton(enabled: false), for: .disabled)
         payButton.layer.cornerRadius = 5
         payButton.setTitle("Processing Payment".localized, for: .disabled)
         return payButton
     }()
+    /// The pay button's title; the currency code is drawn as its symbol.
+    private var payButtonTitle = ""
     var errorLabel: UILabel = {
         let errorLabel = UILabel()
         errorLabel.textColor = .red
         errorLabel.text = ""
-        errorLabel.numberOfLines = 0
-        errorLabel.lineBreakMode = .byWordWrapping
         return errorLabel
     }()
     
     var paymentInProgress: Bool = false {
         didSet {
-            // Pre-existing bug: `payButton.isEnabled = paymentInProgress`
-            // ENABLED the button while processing, allowing the user to fire a
-            // second payment. Invert it. Also gate the CVV field on the same
-            // flag so it isn't permanently disabled after the first payment.
-            self.cvvTextField.isEnabled = !self.paymentInProgress
+            self.cvvTextField.isEnabled = false
+            // Inverted: this enabled the button for the duration of the payment, so the
+            // "Processing Payment" label sat on a still-tappable button. A second tap ran
+            // the saved-card payment again and reported a second result to the merchant.
             self.payButton.isEnabled = !self.paymentInProgress
             if(self.paymentInProgress) {
                 self.loadingSpinner.startAnimating()
-                self.payButton.backgroundColor = NISdk.sharedInstance.niSdkColors.payButtonDisabledBackgroundColor
-                self.payButton.setTitle("Processing Payment".localized, for: .normal)
-                // Lock everything inside the scroll view so taps/typing can't
-                // reach any other field while the payment is in flight.
-                self.view.endEditing(true)
-                self.scrollView.isUserInteractionEnabled = false
+                NISdk.sharedInstance.niSdkColors.applyPayButtonColors(self.payButton, enabled: false,
+                    fadedBackgroundAlpha: 0.7)
+                CurrencySymbol.setPayButtonTitle("Processing Payment".localized, on: self.payButton)
             } else {
                 self.loadingSpinner.stopAnimating()
-                self.payButton.backgroundColor = NISdk.sharedInstance.niSdkColors.payButtonBackgroundColor
-                self.scrollView.isUserInteractionEnabled = true
+                NISdk.sharedInstance.niSdkColors.applyPayButtonColors(self.payButton, enabled: true)
             }
         }
     }
     
     let cardPreviewContainer = UIView()
     let loadingSpinner: UIActivityIndicatorView = {
-        let spinner: UIActivityIndicatorView
-        if #available(iOS 13.0, *) {
-            spinner = UIActivityIndicatorView(style: .medium)
-        } else {
-            spinner = UIActivityIndicatorView(style: .white)
-        }
+        let spinner = UIActivityIndicatorView(style: .medium)
         spinner.color = .gray
         spinner.isHidden = true
         spinner.hidesWhenStopped = true
-        spinner.accessibilityIdentifier = "sdk_savedcard_spinner_loading"
         return spinner
     }()
     
     var makeSaveCardPaymentCallback: MakeSaveCardPaymentCallback
     var cardPreviewController = CardPreviewController()
     let savedCard: SavedCard
-
-    let cvvTextField: UITextField = {
-        let tf = UITextField()
-        tf.accessibilityIdentifier = "sdk_savedcard_field_cvv"
-        return tf
-    }()
-
+    
+    let cvvTextField: UITextField = UITextField()
+    
     required init(makeSaveCardPaymentCallback: @escaping MakeSaveCardPaymentCallback,
                   savedCard: SavedCard,
                   orderAmount: Amount,
@@ -128,50 +112,8 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
     }
     
     fileprivate func updatePayButtonContent(_ order: OrderResponse, _ orderAmount: Amount, _ payButtonTitle: String) {
-        if (order.isSaudiPaymentEnabled! && order.amount?.currencyCode == "SAR") {
-            let stack = UIStackView()
-            stack.axis = .horizontal
-            stack.spacing = 6
-            stack.alignment = .center
-
-            let icon = UIImageView(image: UIImage(named: "riyal", in: Bundle(for: NISdk.self), compatibleWith: nil))
-            icon.contentMode = .scaleAspectFit
-            icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-            icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
-
-            let payLabel = UILabel()
-            payLabel.text = "Pay".localized
-            payLabel.textColor = .white
-            payLabel.font = UIFont.systemFont(ofSize: 20, weight: .medium)
-
-            let amountLabel = UILabel()
-            amountLabel.text = orderAmount.getFormattedAmountValue()
-            amountLabel.textColor = .white
-            amountLabel.font = UIFont.systemFont(ofSize: 20, weight: .medium)
-
-            stack.addArrangedSubview(payLabel)
-            stack.addArrangedSubview(icon)
-            stack.addArrangedSubview(amountLabel)
-            
-            stack.isUserInteractionEnabled = false
-            for view in stack.arrangedSubviews {
-                view.isUserInteractionEnabled = false
-            }
-            
-            self.payButton.addSubview(stack)
-
-            stack.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                stack.centerXAnchor.constraint(equalTo: self.payButton.centerXAnchor),
-                stack.centerYAnchor.constraint(equalTo: self.payButton.centerYAnchor)
-            ])
-        } else {
-            let font = self.payButton.titleLabel?.font ?? UIFont.systemFont(ofSize: 17, weight: .semibold)
-            let color = NISdk.sharedInstance.niSdkColors.payButtonTitleColor
-            self.payButton.setAttributedTitle(
-                AedSymbol.attributed(payButtonTitle, font: font, color: color),
-                for: .normal)
-        }
+        self.payButtonTitle = payButtonTitle
+        CurrencySymbol.setPayButtonTitle(payButtonTitle, on: payButton, disabledText: "Processing Payment".localized)
     }
     
     private func setupCancelButton() {
@@ -179,7 +121,10 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
         self.parent?.navigationItem.title = "Make Payment".localized
         let textAttributes = [NSAttributedString.Key.foregroundColor: NISdk.sharedInstance.niSdkColors.payPageTitleColor]
         navigationController?.navigationBar.titleTextAttributes = textAttributes
+        NISdk.sharedInstance.niSdkColors.applyNavigationBarColors(to: navigationController?.navigationBar)
         self.parent?.navigationItem.rightBarButtonItem = UIBarButtonItem.init(title: "Cancel".localized, style: .done, target: self, action: #selector(self.cancelAction))
+        // nil keeps the default tint. Set on the item: the .done style ignores the bar tint on recent iOS.
+        self.parent?.navigationItem.rightBarButtonItem?.tintColor = NISdk.sharedInstance.niSdkColors.navigationBarButtonColor
     }
     
     private func updateCancelButtonWith(status: Bool) {
@@ -263,21 +208,6 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
 
         // Setup CVV field
         let cvvInputVC = CvvInputVC(onChangeText: onChangeCVV, cvv: self.cvv)
-        cvvInputVC.onEditingDidEnd = { [weak self] in
-            // Validate on blur so the user sees the CVV error inline as they
-            // move on, instead of waiting until they tap Pay.
-            guard let self = self else { return }
-            let (_, errors) = self.validateAllFields()
-            if let first = errors.first {
-                self.errorLabel.text = first.1
-            } else {
-                self.errorLabel.text = ""
-            }
-        }
-        cvvInputVC.onEditingDidBegin = { [weak self] in
-            // Clear any stale error while the user is editing.
-            self?.errorLabel.text = ""
-        }
         let cvvContainer = UIView()
         vStack.addArrangedSubview(cvvContainer)
         cvvContainer.anchor(heightConstant: 60)
@@ -310,7 +240,7 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
                          trailing: contentView.trailingAnchor,
                          padding: UIEdgeInsets(top: 20, left: 30, bottom: 0, right: 30),
                          size: CGSize(width: 0, height: 50))
-
+        
         payButton.addSubview(loadingSpinner)
         let payButtonLabel = payButton.titleLabel
         loadingSpinner.anchor(top: payButtonLabel?.topAnchor,
@@ -323,38 +253,43 @@ class SavedCardViewController: UIViewController, UITextFieldDelegate {
         self?.cvv.value = textField.text ?? ""
     }
     
-    func validateAllFields() -> (Bool, [(String, String)]) {
-        var errors: [(String, String)] = []
-
-        if !cvv.validate() {
-            errors.append(("cvv", "Invalid CVV Field".localized))
+    func validateAllFields() -> (Bool, [String:String]) {
+        var errors: [String:String] = [:]
+        
+        let isCvvValid = cvv.validate()
+        if(!isCvvValid) {
+            errors["cvv"] = "Invalid CVV Field".localized
         }
-
+        
         return (errors.isEmpty, errors)
     }
-
+    
     @objc func payButtonAction() {
         let (isAllValid, errors) = validateAllFields()
-        if isAllValid, let cvv = cvv.value {
-            errorLabel.text = ""
-            let savedCardRequest = SavedCardRequest(
-                expiry: savedCard.expiry,
-                cardholderName: savedCard.cardholderName,
-                cardToken: savedCard.cardToken,
-                cvv: cvv)
-            paymentInProgress = true
-            for subview in self.payButton.subviews {
-                if subview is UIStackView {
-                    subview.removeFromSuperview()
+        if let cvv = cvv.value {
+            if (isAllValid) {
+                errorLabel.text = ""
+                let savedCardRequest = SavedCardRequest(
+                    expiry: savedCard.expiry,
+                    cardholderName: savedCard.cardholderName,
+                    cardToken: savedCard.cardToken,
+                    cvv: cvv)
+                paymentInProgress = true
+                for subview in self.payButton.subviews {
+                    if subview is UIStackView {
+                        subview.removeFromSuperview()
+                    }
+                }
+                updateCancelButtonWith(status: false)
+                makeSaveCardPaymentCallback(savedCardRequest)
+                return
+            } else {
+                if(errors.count == 1) {
+                    errorLabel.text = errors.values.first
+                    return
                 }
             }
-            updateCancelButtonWith(status: false)
-            makeSaveCardPaymentCallback(savedCardRequest)
-            return
         }
-
-        // Always show the dedicated CVV message rather than a generic
-        // "All fields are mandatory" string — CVV is the only field here.
-        errorLabel.text = errors.map { $0.1 }.joined(separator: "\n")
+        errorLabel.text = "All fields are mandatory".localized
     }
 }

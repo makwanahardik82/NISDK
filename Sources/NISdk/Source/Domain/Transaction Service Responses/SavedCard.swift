@@ -7,7 +7,7 @@
 
 import Foundation
 
-public struct SavedCard: Codable, Equatable {
+public struct SavedCard: Codable {
 
     public var maskedPan: String?
     public var expiry: String?

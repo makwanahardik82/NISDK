@@ -18,21 +18,13 @@ public enum CardProvider: String, CaseIterable, Codable {
     case jaywan = "JAYWAN"
     case mada = "MADA"
     case visa = "VISA"
-    case qpay = "QPAY"
-    case benefit = "BENEFIT"
     case unknown
 
-    /// QPAY and BENEFIT are gateway routing schemes that the gateway reports inside
-    /// `paymentMethods.card`, not card networks Apple Pay can tokenize. Excluding them keeps them
-    /// out of `PKPaymentRequest.supportedNetworks`, which would otherwise advertise Visa on an
-    /// outlet that never enabled Visa.
-    public var isApplePayNetwork: Bool {
-        switch self {
-        case .qpay, .benefit: return false
-        default: return true
-        }
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = CardProvider(rawValue: raw) ?? .unknown
     }
-
+    
     public var pkNetworkType: PKPaymentNetwork {
         switch self {
         case .visa: return .visa
@@ -47,8 +39,6 @@ public enum CardProvider: String, CaseIterable, Codable {
             return .visa
         }
         case .jaywan: return .visa
-        case .qpay: return .visa
-        case .benefit: return .visa
         case .unknown: return .visa
         }
     }

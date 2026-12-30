@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import os.log
 import PassKit
 
 typealias MakePaymentCallback = (PaymentRequest) -> Void
@@ -29,23 +30,29 @@ class PaymentViewController: UIViewController {
     var applePayRequest: PKPaymentRequest?
     private let cvv: String?
     private var host: String?
-    var clickToPayConfig: ClickToPayConfig?
-    private weak var clickToPayDelegate: ClickToPayDelegate?
-    var aaniBackLink: String?
-    var orderItems: [OrderItem] = []
-    var savedCards: [SavedCard] = []
-    private var lastPaymentResponse: PaymentResponse?
-    /// Cause of the pending non-successful result, reported alongside it to the merchant.
-    private var paymentError: NIPaymentError?
-    /// Set once a terminal result has begun closing out the payment, so a second one cannot
-    /// push another result screen or dismiss twice. Main queue only.
+
+    // Apple Pay concurrent-authorization coordination. For Apple Pay we present the
+    // native sheet immediately and run the authorization network call in parallel (no
+    // intermediate "Authenticating Payment" screen). The access token is only needed
+    // once the user authorizes, so this tracks whether that call has resolved and holds
+    // a waiter until it does.
+    private enum ApplePayAuthState { case pending, success, failed }
+    private var applePayAuthState: ApplePayAuthState = .pending
+    private var onApplePayAuthResolved: ((Bool) -> Void)?
+    // The Apple Pay sheet must be presented only once this controller is actually in the
+    // window (viewDidAppear) — presenting from viewDidLoad is dropped by UIKit. Set in
+    // viewDidLoad, consumed on first appearance.
+    private var pendingApplePaySheetPresentation = false
+    /// Set once a terminal status has been reported to the merchant. `paymentDidComplete` is
+    /// a one-shot contract, but several independent paths can reach it, so the first terminal
+    /// result wins and any later one is dropped. Read and written only on the main queue,
+    /// inside finishPaymentAndClosePaymentViewController.
     private var hasFinishedPayment = false
-    /// Set once the merchant has been told the outcome. `paymentDidComplete` is a one-shot
-    /// contract, but several independent paths reach it — the Apple Pay sheet's two
-    /// dismissal callbacks, a partial-auth failure, the deferred result screen — so the
-    /// first result wins and any later one is dropped. Main queue only.
-    private var hasReportedPaymentResult = false
-    
+    // Max time to wait for the background authorization token AFTER the user authorizes
+    // the Apple Pay sheet, before failing the sheet rather than hanging on the much
+    // longer default URLSession timeout.
+    private let applePayAuthTimeout: TimeInterval = 15
+
     init(order: OrderResponse, cardPaymentDelegate: CardPaymentDelegate,
          applePayDelegate: ApplePayDelegate?, paymentMedium: PaymentMedium) {
         self.order = order
@@ -57,7 +64,7 @@ class PaymentViewController: UIViewController {
         self.cvv = nil
         super.init(nibName: nil, bundle: nil)
     }
-    
+
     init(paymentResponse: PaymentResponse, cardPaymentDelegate: CardPaymentDelegate) {
         self.order = OrderResponse()
         self.paymentMedium = .ThreeDSTwo
@@ -66,7 +73,7 @@ class PaymentViewController: UIViewController {
         self.cvv = nil
         super.init(nibName: nil, bundle: nil)
     }
-    
+
     init(order: OrderResponse,
          cardPaymentDelegate: CardPaymentDelegate,
          applePayDelegate: ApplePayDelegate?,
@@ -82,17 +89,28 @@ class PaymentViewController: UIViewController {
         self.cvv = cvv
         super.init(nibName: nil, bundle: nil)
     }
-    
+
     required init?(coder aDecoder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        print("orderRef \(self.order.reference ?? "")")
+        os_log("[NISdk] PaymentViewController loaded — medium: %{public}@, orderRef: %{public}@",
+               log: NISdkLogger.payment, type: .info, paymentMedium.rawVal, order.reference ?? "")
         self.performPreAuthChecksAndBeginAuth()
     }
-    
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Present the Apple Pay sheet now that we're in the window. Guarded so it only
+        // fires on the first appearance, not when the sheet later dismisses back to us.
+        if pendingApplePaySheetPresentation {
+            pendingApplePaySheetPresentation = false
+            initiatePaymentForm()
+        }
+    }
+
     // Perform any checks that need to be done before auth
     private func performPreAuthChecksAndBeginAuth() {
         if(self.paymentMedium == .ThreeDSTwo ) {
@@ -100,14 +118,14 @@ class PaymentViewController: UIViewController {
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: .ThreeDSFailed, and: .AuthFailed);
                 return
             }
-            
+
             guard let threeDSTwoAuthenticationURL = self.paymentResponse?.paymentLinks?.paymentLink else {
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: .ThreeDSFailed, and: .AuthFailed);
                 return
             }
-            
+
             let authUrl = URL(string: threeDSTwoAuthenticationURL)
-            
+
             guard let authUrlHost = authUrl?.host,
                     let outletId = paymentResponse?.outletId,
                     let orderReference = paymentResponse?.orderReference else {
@@ -121,16 +139,27 @@ class PaymentViewController: UIViewController {
             self.execThreeDSTwo(using: authenticationCode, domain: authUrlHost)
             return
         }
-        
-        // Apple pay is not enabled by merchant, hence abort payment flow
-        if(self.paymentMedium == .ApplePay && (self.order.embeddedData?.payment?[0].paymentLinks?.applePayLink) == nil) {
-            self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: .ThreeDSFailed, and: .AuthFailed);
+
+        if(self.paymentMedium == .ApplePay) {
+            // Apple pay is not enabled by merchant, hence abort payment flow
+            if (self.order.embeddedData?.payment?[0].paymentLinks?.applePayLink) == nil {
+                self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: .ThreeDSFailed, and: .AuthFailed);
+                return
+            }
+            // Smoother journey: authorize in the background now, and present the Apple Pay
+            // sheet as soon as this controller appears (viewDidAppear) — no blocking
+            // "Authenticating Payment" screen. The token is only consumed after the user
+            // authorizes (Face/Touch ID), by which time the auth call has almost always
+            // completed. The sheet is presented on appear (not here) because presenting
+            // from viewDidLoad — before the view is in the window — is silently dropped.
+            self.beginConcurrentApplePayAuthorization()
+            self.pendingApplePaySheetPresentation = true
             return
         }
         // 1. Perform authorization by aquiring a payment token
         self.authorizePayment()
     }
-    
+
     private func execThreeDSTwo(using code: String, domain: String) {
         let authUrl = "https://\(domain)/transactions/paymentAuthorization"
         transactionService.authorizePayment(for: code, using: authUrl, on: {
@@ -145,10 +174,17 @@ class PaymentViewController: UIViewController {
                 self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: .AuthFailed)
             }
         })
-        
+
     }
-    
+
     private func authorizePayment() {
+        os_log("[NISdk] authorizePayment — starting", log: NISdkLogger.auth, type: .info)
+        os_log("[NISdk] authorizePayment — authCode: %{public}@, paymentAuthLink: %{public}@, orderLink: %{public}@, payPageLink: %{public}@",
+               log: NISdkLogger.auth, type: .debug,
+               order.getAuthCode() ?? "nil",
+               order.orderLinks?.paymentAuthorizationLink ?? "nil",
+               order.orderLinks?.orderLink ?? "nil",
+               order.orderLinks?.payPageLink ?? "nil")
         cardPaymentDelegate?.authorizationDidBegin?()
         self.transition(to: .authorizing)
         if let authCode = order.getAuthCode(),
@@ -159,10 +195,7 @@ class PaymentViewController: UIViewController {
                     // Callback hell...
                     self?.paymentToken = paymentToken
                     self?.accessToken = accessToken
-                    // Click to Pay's merchant-config (VCTP) lookup is resolved lazily inside
-                    // ClickToPayViewController when the Click to Pay row is actually tapped — see
-                    // initiateClickToPayFromUnifiedPage(). We no longer pre-warm it here, so non-CtP
-                    // flows (QPay, card, Apple Pay, Aani) don't fire the /config/.../vctp call.
+                    os_log("[NISdk] authorizePayment — success, initiating payment form", log: NISdkLogger.auth, type: .info)
                     // 2. Show card payment screen after authorization (payment token is received)
                     DispatchQueue.main.async { // Use the main thread to update any UI
                         self?.cardPaymentDelegate?.authorizationDidComplete?(with: .AuthSuccess)
@@ -170,19 +203,90 @@ class PaymentViewController: UIViewController {
                         self?.initiatePaymentForm()
                     }
                 } else {
+                    os_log("[NISdk] authorizePayment — failed: no tokens in response", log: NISdkLogger.auth, type: .error)
                     self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: .AuthFailed)
                 }
             })
         } else {
+            os_log("[NISdk] authorizePayment — failed: missing authCode or payment link", log: NISdkLogger.auth, type: .error)
             // Close payment view controller if authCode or payment link is broken
             self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: .AuthFailed)
         }
     }
 
+    // Runs the authorization network call for Apple Pay WITHOUT showing the
+    // "Authenticating Payment" screen. Tokens are stored on success and any waiter
+    // registered via whenApplePayAuthResolved(_:) is notified.
+    private func beginConcurrentApplePayAuthorization() {
+        os_log("[NISdk] applePay — starting concurrent authorization (no loading screen)", log: NISdkLogger.auth, type: .info)
+        cardPaymentDelegate?.authorizationDidBegin?()
+        guard let authCode = order.getAuthCode(),
+              let paymentLink = order.orderLinks?.paymentAuthorizationLink else {
+            os_log("[NISdk] applePay — authorization failed: missing authCode or payment link", log: NISdkLogger.auth, type: .error)
+            self.resolveApplePayAuth(success: false)
+            return
+        }
+        transactionService.authorizePayment(for: authCode, using: paymentLink, on: {
+            [weak self] tokens in
+            guard let self = self else { return }
+            if let paymentToken = tokens["payment-token"], let accessToken = tokens["access-token"] {
+                self.paymentToken = paymentToken
+                self.accessToken = accessToken
+                os_log("[NISdk] applePay — concurrent authorization succeeded", log: NISdkLogger.auth, type: .info)
+                DispatchQueue.main.async {
+                    self.cardPaymentDelegate?.authorizationDidComplete?(with: .AuthSuccess)
+                    self.cardPaymentDelegate?.paymentDidBegin?()
+                    self.resolveApplePayAuth(success: true)
+                }
+            } else {
+                os_log("[NISdk] applePay — concurrent authorization failed: no tokens", log: NISdkLogger.auth, type: .error)
+                DispatchQueue.main.async {
+                    self.resolveApplePayAuth(success: false)
+                }
+            }
+        })
+    }
+
+    private func resolveApplePayAuth(success: Bool) {
+        applePayAuthState = success ? .success : .failed
+        let waiter = onApplePayAuthResolved
+        onApplePayAuthResolved = nil
+        waiter?(success)
+    }
+
+    // Invokes `completion` once authorization has resolved: immediately if it already
+    // has, otherwise when it does — or `false` if it hasn't within `applePayAuthTimeout`.
+    // `true` means the access token is available. The completion is guaranteed to run
+    // exactly once (resolution or timeout, whichever comes first).
+    private func whenApplePayAuthResolved(_ completion: @escaping (Bool) -> Void) {
+        var hasFired = false
+        let fireOnce: (Bool) -> Void = { success in
+            if hasFired { return }
+            hasFired = true
+            completion(success)
+        }
+        switch applePayAuthState {
+        case .success:
+            fireOnce(true)
+        case .failed:
+            fireOnce(false)
+        case .pending:
+            onApplePayAuthResolved = fireOnce
+            let timeout = applePayAuthTimeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard !hasFired else { return }
+                os_log("[NISdk] applePay — token not received within %.0fs of authorization, failing sheet", log: NISdkLogger.auth, type: .error, timeout)
+                self?.onApplePayAuthResolved = nil
+                fireOnce(false)
+            }
+        }
+    }
+
     private func initiatePaymentForm() {
+        os_log("[NISdk] initiatePaymentForm — medium: %{public}@", log: NISdkLogger.payment, type: .info, paymentMedium.rawVal)
         switch paymentMedium {
         case .Card:
-            let unifiedPaymentPage = UnifiedPaymentPageViewController(order: order, onCancel: {
+            let cardPaymentViewController = CardPaymentViewController(makePaymentCallback: self.makePayment, order: order, onCancel: {
                 [weak self] in
                 if NISdk.sharedInstance.shouldShowCancelAlert {
                     self?.showCancelPaymentAlert(with: .PaymentCancelled, and: nil, and: nil)
@@ -190,97 +294,7 @@ class PaymentViewController: UIViewController {
                     self?.finishPaymentAndClosePaymentViewController(with: .PaymentCancelled, and: nil, and: nil)
                 }
             })
-            unifiedPaymentPage.makePaymentCallback = self.makePayment
-            unifiedPaymentPage.onApplePayTapped = { [weak self] in
-                self?.initiateApplePayFromUnifiedPage()
-            }
-            unifiedPaymentPage.onClickToPayTapped = { [weak self] in
-                self?.initiateClickToPayFromUnifiedPage()
-            }
-            unifiedPaymentPage.onAaniTapped = { [weak self] in
-                self?.initiateAaniFromUnifiedPage()
-            }
-            unifiedPaymentPage.onQPayTapped = { [weak self] in
-                self?.initiateQPayFromUnifiedPage()
-            }
-            unifiedPaymentPage.onBenefitTapped = { [weak self] in
-                self?.initiateBenefitFromUnifiedPage()
-            }
-            // Signal to UnifiedPaymentPage whether the Slice link is present on the order — drives
-            // whether the brand banner is shown when the entered card returns no eligible offers.
-            unifiedPaymentPage.sliceEligibilityLinkPresent = order.embeddedData?.getSliceEligibilityCheckLink() != nil
-            unifiedPaymentPage.onCheckSliceEligibility = { [weak self] value, expiry, isSavedToken, completion in
-                guard let self = self,
-                      let sliceEligibilityUrl = self.order.embeddedData?.getSliceEligibilityCheckLink(),
-                      let accessToken = self.accessToken else {
-                    completion(nil)
-                    return
-                }
-                let handle: (Data?, URLResponse?, Error?) -> Void = { data, _, _ in
-                    guard let data = data,
-                          let response = try? JSONDecoder().decode(SliceEligibilityResponse.self, from: data) else {
-                        completion(nil)
-                        return
-                    }
-                    completion(response)
-                }
-                if isSavedToken {
-                    // Saved-card flow → API expects the token in `cardToken`, not `pan`.
-                    self.transactionService.checkSliceEligibility(
-                        with: sliceEligibilityUrl,
-                        using: accessToken,
-                        cardToken: value,
-                        expiry: expiry,
-                        on: handle
-                    )
-                } else {
-                    self.transactionService.checkSliceEligibility(
-                        with: sliceEligibilityUrl,
-                        using: accessToken,
-                        pan: value,
-                        expiry: expiry,
-                        on: handle
-                    )
-                }
-            }
-            // Visa Installments eligibility check — fires after Slice fails/empty when the
-            // vis-eligibility-check link is present and the entered card is Visa.
-            // Manual entry → send raw PAN in the `pan` field; saved cards → send the token in `cardToken`.
-            unifiedPaymentPage.onCheckVisEligibility = { [weak self] value, isSavedToken, completion in
-                guard let self = self,
-                      self.order.embeddedData?.getVisEligibilityCheckLink() != nil else {
-                    completion(nil)
-                    return
-                }
-                let request = isSavedToken
-                    ? VisaEligibilityRequets(cardToken: value, pan: nil)
-                    : VisaEligibilityRequets(cardToken: nil, pan: value)
-                self.getVisaPlans(
-                    visaEligibilityRequets: request,
-                    onResponse: { visaPlans in
-                        DispatchQueue.main.async { completion(visaPlans) }
-                    }
-                )
-            }
-            var cards = savedCards
-            if cards.isEmpty, let savedCard = order.savedCard {
-                cards = [savedCard]
-            }
-            unifiedPaymentPage.savedCards = Array(cards.suffix(3))
-            unifiedPaymentPage.orderItems = orderItems
-            unifiedPaymentPage.allowedCardProviders = order.paymentMethods?.card
-            unifiedPaymentPage.onMakeSavedCardPayment = { [weak self] card, cvv, visaRequest in
-                guard let self = self else { return }
-                let savedCardRequest = SavedCardRequest(
-                    expiry: card.expiry,
-                    cardholderName: card.cardholderName,
-                    cardToken: card.cardToken,
-                    cvv: cvv
-                )
-                savedCardRequest.visaRequest = visaRequest
-                self.makeSavedCardPayment(savedCardRequest)
-            }
-            self.transition(to: .renderCardPaymentForm(unifiedPaymentPage))
+            self.transition(to: .renderCardPaymentForm(cardPaymentViewController))
             break
         case .ApplePay:
             if let applePayRequest = applePayRequest {
@@ -288,9 +302,7 @@ class PaymentViewController: UIViewController {
                                                         order: order,
                                                         onDismissCallback: handlePaymentResponse,
                                                         onAuthorizeApplePayCallback: handleApplePayAuthorization)
-                if let allowedPKPaymentNetworks = order.paymentMethods?.card?
-                    .filter({ $0.isApplePayNetwork })
-                    .map({ $0.pkNetworkType }) {
+                if let allowedPKPaymentNetworks = order.paymentMethods?.card?.map({ $0.pkNetworkType }) {
                     applePayRequest.supportedNetworks = Array(Set(allowedPKPaymentNetworks))
                 }
                 // Dont use container view controllers for apple pay
@@ -338,269 +350,56 @@ class PaymentViewController: UIViewController {
             break
         }
     }
-    
-    private func initiateApplePayFromUnifiedPage() {
-        print("ApplePay: initiateApplePayFromUnifiedPage called")
-        guard let applePayRequest = applePayRequest, let applePayDelegate = applePayDelegate else {
-            print("ApplePay: FAILED - applePayRequest is nil: \(self.applePayRequest == nil), applePayDelegate is nil: \(self.applePayDelegate == nil)")
-            return
-        }
-        print("ApplePay: Creating ApplePayController")
-        print("ApplePay: merchantIdentifier: \(applePayRequest.merchantIdentifier)")
-        print("ApplePay: countryCode: \(applePayRequest.countryCode)")
-        print("ApplePay: currencyCode: \(applePayRequest.currencyCode)")
-        print("ApplePay: summaryItems: \(applePayRequest.paymentSummaryItems.map { "\($0.label): \($0.amount)" })")
-        print("ApplePay: merchantCapabilities: \(applePayRequest.merchantCapabilities.rawValue)")
-        print("ApplePay: applePayLink: \(order.embeddedData?.payment?[0].paymentLinks?.applePayLink == nil ? "nil" : "present")")
-
-        applePayController = ApplePayController(applePayDelegate: applePayDelegate,
-                                                order: order,
-                                                onDismissCallback: { [weak self] paymentResponse in
-                                                    guard let paymentResponse = paymentResponse else {
-                                                        // User cancelled Apple Pay — stay on unified payment page
-                                                        return
-                                                    }
-                                                    self?.handlePaymentResponse(paymentResponse)
-                                                },
-                                                onAuthorizeApplePayCallback: handleApplePayAuthorization)
-        if let allowedPKPaymentNetworks = order.paymentMethods?.card?
-            .filter({ $0.isApplePayNetwork })
-            .map({ $0.pkNetworkType }) {
-            let networks = Array(Set(allowedPKPaymentNetworks))
-            applePayRequest.supportedNetworks = networks
-            print("ApplePay: supportedNetworks: \(networks.map { $0.rawValue })")
-        }
-        let pkPaymentAuthorizationVC = PKPaymentAuthorizationViewController(paymentRequest: applePayRequest)
-        if let pkPaymentAuthorizationVC = pkPaymentAuthorizationVC {
-            pkPaymentAuthorizationVC.delegate = applePayController
-            print("ApplePay: Presenting PKPaymentAuthorizationViewController")
-            self.present(pkPaymentAuthorizationVC, animated: true, completion: {
-                print("ApplePay: PKPaymentAuthorizationViewController presented successfully")
-            })
-        } else {
-            print("ApplePay: FAILED - PKPaymentAuthorizationViewController init returned nil (invalid payment request)")
-        }
-    }
-
-    private func initiateAaniFromUnifiedPage() {
-        guard let backLink = aaniBackLink else { return }
-        do {
-            let aaniPayArgs = try order.toAaniPayArgs(backLink, accessToken: self.accessToken)
-            if #available(iOS 14.0, *) {
-                let aaniVC = AaniPayViewController(aaniPayArgs: aaniPayArgs) { [weak self] status in
-                    switch status {
-                    case .success:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentSuccess, and: nil, and: nil)
-                    case .cancelled:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentCancelled, and: nil, and: nil)
-                    case .dismissedToPaymentPage:
-                        break // Aani modal already dismissed, return to unified payment page
-                    default:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                    }
-                }
-                let navController = UINavigationController(rootViewController: aaniVC)
-                navController.modalPresentationStyle = .pageSheet
-                self.present(navController, animated: true)
-            }
-        } catch {
-            print("Aani: Failed to build args - \(error)")
-        }
-    }
-
-    private func initiateQPayFromUnifiedPage() {
-        guard let token = self.accessToken, !token.isEmpty else {
-            print("QPay: missing access token; cannot start checkout")
-            finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-            return
-        }
-        do {
-            let args = try order.toQPayInitArgs()
-            let qpayVC = QPayViewController(
-                args: args,
-                transactionService: transactionService,
-                accessToken: token
-            ) { [weak self] status in
-                switch status {
-                case .success:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentSuccess, and: nil, and: nil)
-                case .failed:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                case .cancelled:
-                    // User cancelled QPay — return to unified payment page
-                    break
-                case .invalidRequest:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                @unknown default:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                }
-            }
-            let navController = UINavigationController(rootViewController: qpayVC)
-            navController.modalPresentationStyle = .pageSheet
-            self.present(navController, animated: true)
-        } catch {
-            print("QPay: Failed to build args - \(error)")
-        }
-    }
-
-    private func initiateBenefitFromUnifiedPage() {
-        guard let token = self.accessToken, !token.isEmpty else {
-            print("Benefit: missing access token; cannot start checkout")
-            finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-            return
-        }
-        do {
-            let args = try order.toBenefitInitArgs()
-            let benefitVC = BenefitViewController(
-                args: args,
-                transactionService: transactionService,
-                accessToken: token
-            ) { [weak self] status in
-                switch status {
-                case .success:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentSuccess, and: nil, and: nil)
-                case .postAuthReview:
-                    self?.finishPaymentAndClosePaymentViewController(with: .PaymentPostAuthReview, and: nil, and: nil)
-                case .failed(let error):
-                    // A configuration problem is the integration's to fix, not a payment the payer
-                    // could have completed, so it is reported as an invalid request rather than as
-                    // a declined payment.
-                    let status: PaymentStatus = error.category == .configuration
-                        ? .InValidRequest
-                        : .PaymentFailed
-                    self?.finishPaymentAndClosePaymentViewController(with: status, and: nil, and: nil,
-                                                                     error: error)
-                case .dismissed:
-                    // Backed out before Benefit recorded anything — the order is untouched, so the
-                    // payer stays on the payment page with their other options intact.
-                    break
-                case .cancelledOnProvider:
-                    // Cancelling on Benefit's own page is the payer changing their mind, not a
-                    // payment outcome, so it hands them back to the payment page with their other
-                    // options intact rather than ending the payment on their behalf.
-                    break
-                }
-            }
-            let navController = UINavigationController(rootViewController: benefitVC)
-            navController.modalPresentationStyle = .pageSheet
-            // A swipe-down would tear the sheet away without ever running the completion handler,
-            // so a payment the payer had already authorised would be silently dropped. Cancel is
-            // the only way out, and it resolves the payment when the gateway callback was reached.
-            navController.isModalInPresentation = true
-            self.present(navController, animated: true)
-        } catch {
-            // The order is missing the links Benefit needs, so the request was never valid.
-            print("Benefit: Failed to build args - \(error)")
-            finishPaymentAndClosePaymentViewController(
-                with: .InValidRequest, and: nil, and: nil,
-                error: NIPaymentError(category: .configuration,
-                                      message: "Benefit cannot start for this order: \(error)",
-                                      paymentMethod: BenefitViewController.methodName))
-        }
-    }
-
-    private func initiateClickToPayFromUnifiedPage() {
-        guard let config = clickToPayConfig else { return }
-
-        do {
-            let args = try self.order.toClickToPayArgs()
-            let cookie = self.paymentToken.flatMap { "payment-token=\($0)" }
-
-            // Create ClickToPayVC without email — it will check recognition
-            // via getCards({}) first. If recognized, cards are shown directly.
-            // If not, the in-page email entry appears (no second SDK init needed).
-            let clickToPayVC = ClickToPayViewController(
-                clickToPayConfig: config,
-                clickToPayArgs: args,
-                orderReference: self.order.reference,
-                accessToken: self.accessToken,
-                paymentCookie: cookie,
-                userEmail: nil,
-                onCompletion: { [weak self] status in
-                    switch status {
-                    case .success:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentSuccess, and: nil, and: nil)
-                    case .postAuthReview:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentPostAuthReview, and: nil, and: nil)
-                    case .failed:
-                        self?.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                    default:
-                        // Click to Pay was cancelled, stay on unified page
-                        break
-                    }
-                }
-            )
-            let navController = UINavigationController(rootViewController: clickToPayVC)
-            navController.modalPresentationStyle = .pageSheet
-            self.present(navController, animated: true)
-        } catch {
-            print("ClickToPay: Failed to build args - \(error)")
-        }
-    }
 
     lazy private var handleApplePayAuthorization: OnAuthorizeApplePayCallback  = {
         [unowned self] payment, completion in
-        print("ApplePay: handleApplePayAuthorization called, payment: \(payment != nil), completion: \(completion != nil)")
-        self.getPayerIp() { (payerIp) -> () in
-            print("ApplePay: getPayerIp completed, payerIp: \(payerIp ?? "nil")")
-            if let payment = payment, let completion = completion {
-                print("ApplePay: Posting Apple Pay response, accessToken: \(self.accessToken != nil ? "present" : "nil")")
-                print("ApplePay: applePayLink: \(self.order.embeddedData?.payment?[0].paymentLinks?.applePayLink == nil ? "nil" : "present")")
-                self.transactionService.postApplePayResponse(for: self.order,
-                                                             with: payment,
-                                                             using: self.accessToken!,
-                                                             payerIp: payerIp, on: {
-                    [unowned self] data, response, error in
-                    print("ApplePay: postApplePayResponse completed")
-                    if let error = error {
-                        print("ApplePay: postApplePayResponse ERROR: \(error)")
-                    }
-                    if let httpResponse = response as? HTTPURLResponse {
-                        print("ApplePay: postApplePayResponse HTTP status: \(httpResponse.statusCode)")
-                    }
-                    if let data = data {
-                        print("ApplePay: postApplePayResponse data size: \(data.count) bytes")
-                        if let rawString = String(data: data, encoding: .utf8) {
-                            print("ApplePay: postApplePayResponse raw: \(rawString.prefix(500))")
-                        }
-                        do {
-                            let paymentResponse: PaymentResponse = try JSONDecoder().decode(PaymentResponse.self, from: data)
-                            print("ApplePay: Payment response state: \(paymentResponse.state ?? "nil")")
-                            if(paymentResponse.state == "AUTHORISED" || paymentResponse.state == "CAPTURED" || paymentResponse.state == "PURCHASED" || paymentResponse.state == "VERIFIED" || paymentResponse.state == "POST_AUTH_REVIEW") {
-                                print("ApplePay: Payment SUCCESS - completing with .success")
-                                completion(PKPaymentAuthorizationResult(status: .success, errors: nil), paymentResponse)
-                            } else {
-                                print("ApplePay: Payment FAILED state: \(paymentResponse.state ?? "nil") - completing with .failure")
-                                completion(PKPaymentAuthorizationResult(status: .failure, errors: nil), paymentResponse)
+        // The Apple Pay sheet was presented without waiting for authorization. Now that
+        // the user has authorized, ensure the access token has arrived (it almost always
+        // has, during the Face/Touch ID step) before posting the Apple Pay response.
+        self.whenApplePayAuthResolved { authSucceeded in
+            guard authSucceeded, let accessToken = self.accessToken else {
+                // Authorization failed or its token never arrived — fail the Apple Pay
+                // sheet gracefully rather than crashing on a missing token.
+                os_log("[NISdk] applePay — authorization unavailable at authorize time, failing sheet", log: NISdkLogger.payment, type: .error)
+                if let completion = completion {
+                    completion(PKPaymentAuthorizationResult(status: .failure, errors: nil), nil)
+                } else {
+                    self.handlePaymentResponse(nil)
+                }
+                return
+            }
+            self.getPayerIp() { (payerIp) -> () in
+                if let payment = payment, let completion = completion {
+                    self.transactionService.postApplePayResponse(for: self.order,
+                                                                 with: payment,
+                                                                 using: accessToken,
+                                                                 payerIp: payerIp, on: {
+                        [unowned self] data, response, error in
+                        if let data = data {
+                            do {
+                                let paymentResponse: PaymentResponse = try JSONDecoder().decode(PaymentResponse.self, from: data)
+                                if(paymentResponse.state == "AUTHORISED" || paymentResponse.state == "CAPTURED" || paymentResponse.state == "PURCHASED" || paymentResponse.state == "VERIFIED" || paymentResponse.state == "POST_AUTH_REVIEW") {
+                                    completion(PKPaymentAuthorizationResult(status: .success, errors: nil), paymentResponse)
+                                } else {
+                                    completion(PKPaymentAuthorizationResult(status: .failure, errors: nil), paymentResponse)
+                                }
+                            } catch let error {
+                                os_log("[NISdk] makeApplePayment — failed to decode payment response: %{public}@", log: NISdkLogger.payment, type: .error, error.localizedDescription)
+                                completion(PKPaymentAuthorizationResult(status: .failure, errors: nil), nil)
                             }
-                        } catch let error {
-                            print("ApplePay: Failed to decode payment response: \(error)")
-                            completion(PKPaymentAuthorizationResult(status: .failure, errors: nil), nil)
                         }
-                    } else {
-                        print("ApplePay: postApplePayResponse returned NO data")
-                    }
-                })
-            } else {
-                print("ApplePay: payment or completion is nil, calling handlePaymentResponse(nil)")
-                self.handlePaymentResponse(nil)
+                    })
+                } else {
+                    self.handlePaymentResponse(nil)
+                }
             }
         }
     }
-    
+
     lazy private var makePayment = { (paymentRequest: PaymentRequest) in
         // 3. Make Payment
         self.getPayerIp() { (payerIp) -> () in
             paymentRequest.payerIp = payerIp
-
-            // The unified-page inline Vis flow already presents the plans and writes the user's
-            // chosen plan into `paymentRequest.visaRequest`. When that's set, skip the legacy
-            // post-tap getVisaPlans + full-screen `VisaInstallmentViewController` so the user
-            // isn't asked to pick a plan a second time.
-            if paymentRequest.visaRequest != nil {
-                self.makeCardPayment(paymentRequest: paymentRequest)
-                return
-            }
 
             self.getVisaPlans(visaEligibilityRequets: VisaEligibilityRequets(cardToken: nil, pan: paymentRequest.pan), onResponse: { visaPlan in
                 if let plans = visaPlan, let fullAmount = self.order.amount, let cardNumber = paymentRequest.pan {
@@ -608,7 +407,6 @@ class PaymentViewController: UIViewController {
                         self.makeCardPayment(paymentRequest: paymentRequest)
                     } else {
                         DispatchQueue.main.async {
-                            if #available(iOS 13.0, *) {
                             self.transition(to: .renderCardPaymentForm(VisaInstallmentViewController(visaPlan: plans, fullAmount: fullAmount, cardNumber: cardNumber, onMakePayment: { visaRequest in
                                 paymentRequest.visaRequest = visaRequest
                                 self.makeCardPayment(paymentRequest: paymentRequest)
@@ -620,7 +418,6 @@ class PaymentViewController: UIViewController {
                                     self?.finishPaymentAndClosePaymentViewController(with: .PaymentCancelled, and: nil, and: nil)
                                 }
                             })))
-                        }
                         }
                     }
                 } else {
@@ -640,86 +437,55 @@ class PaymentViewController: UIViewController {
                     let paymentResponse: PaymentResponse = try JSONDecoder().decode(PaymentResponse.self, from: data)
                     // 4. Intermediatory checks for payment failure attempts and anything else
                     self.handlePaymentResponse(paymentResponse)
-                } catch _ {
+                } catch {
+                    os_log("[NISdk] makeCardPayment — failed to decode payment response: %{public}@", log: NISdkLogger.payment, type: .error, error.localizedDescription)
                     self.handlePaymentResponse(nil)
                 }
             }
         })
     }
-    
+
     lazy private var makeSavedCardPayment = { (savedCardRequest: SavedCardRequest) in
         // 3. Make Payment
         self.getPayerIp() { (payerIp) -> () in
             savedCardRequest.payerIp = payerIp
 
-            // The savedCardUrl / accessToken are required for the actual PUT.
-            // Fail the flow if either is missing instead of silently leaving
-            // the UI stuck on "Processing Payment" — this is the bug the user
-            // reported when paying with a saved card on the unified pay page.
-            guard let savedCardUrl = self.order.embeddedData?.getSavedCardLink(),
-                  let accessToken = self.accessToken else {
-                self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                return
-            }
-
-            // Inline Vis flow already attached the chosen plan — skip the legacy full-screen prompt.
-            if savedCardRequest.visaRequest != nil {
-                self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
-                return
-            }
-
-            // Use the request's cardToken (set by the unified flow when the
-            // user picks from multiple saved cards) so we don't depend on the
-            // singular `order.savedCard` — which is only populated when the
-            // order has exactly one saved card. Pre-existing code only checked
-            // `order.savedCard?.cardToken`, so the unified multi-card flow
-            // fell through and the function returned without doing anything,
-            // leaving the form stuck in `paymentInProgress = true`.
-            let cardToken = savedCardRequest.cardToken ?? self.order.savedCard?.cardToken
-            let cardNumber = self.order.savedCard?.maskedPan
-            let matchedCandidates = self.order.visSavedCardMatchedCandidates?.matchedCandidates
-            let matchedCandidate = cardToken.flatMap { token in
-                matchedCandidates?.first(where: { $0.cardToken == token })
-            }
-
-            // Vis eligibility lookup is only meaningful if we have a matched
-            // candidate, a cardNumber to display in the plan UI, and an
-            // order amount. Anything missing → straight to the payment PUT.
-            guard let token = cardToken,
-                  let cardNumber = cardNumber,
-                  let candidate = matchedCandidate,
-                  candidate.eligibilityStatus == "MATCHED" else {
-                self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
-                return
-            }
-
-            self.getVisaPlans(visaEligibilityRequets: VisaEligibilityRequets(cardToken: token, pan: nil), onResponse: { visaPlan in
-                guard let plans = visaPlan, let fullAmount = self.order.amount, !plans.matchedPlans.isEmpty else {
-                    self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
-                    return
-                }
-                DispatchQueue.main.async {
-                    if #available(iOS 13.0, *) {
-                        self.transition(to: .renderCardPaymentForm(VisaInstallmentViewController(visaPlan: plans, fullAmount: fullAmount, cardNumber: cardNumber, onMakePayment: { visaRequest in
-                            savedCardRequest.visaRequest = visaRequest
-                            self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
-                        }, onCancel: {
-                            [weak self] in
-                            if NISdk.sharedInstance.shouldShowCancelAlert {
-                                self?.showCancelPaymentAlert(with: .PaymentCancelled, and: nil, and: nil)
+            if let savedCardUrl = self.order.embeddedData?.getSavedCardLink(), let accessToken = self.accessToken, let cardToken = self.order.savedCard?.cardToken, let cardNumber = self.order.savedCard?.maskedPan {
+                if let matchedCandidates: [MatchedCandidate] = self.order.visSavedCardMatchedCandidates?.matchedCandidates, let candidate = matchedCandidates.first(where: { $0.cardToken == cardToken }) {
+                    if candidate.eligibilityStatus == "MATCHED" {
+                        self.getVisaPlans(visaEligibilityRequets: VisaEligibilityRequets(cardToken: cardToken, pan: nil), onResponse: { visaPlan in
+                            if let plans = visaPlan, let fullAmount = self.order.amount {
+                                if (plans.matchedPlans.isEmpty) {
+                                    self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
+                                } else {
+                                    DispatchQueue.main.async {
+                                        self.transition(to: .renderCardPaymentForm(VisaInstallmentViewController(visaPlan: plans, fullAmount: fullAmount, cardNumber: cardNumber, onMakePayment: { visaRequest in
+                                            savedCardRequest.visaRequest = visaRequest
+                                            self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
+                                        }, onCancel: {
+                                            [weak self] in
+                                            if NISdk.sharedInstance.shouldShowCancelAlert {
+                                                self?.showCancelPaymentAlert(with: .PaymentCancelled, and: nil, and: nil)
+                                            } else {
+                                                self?.finishPaymentAndClosePaymentViewController(with: .PaymentCancelled, and: nil, and: nil)
+                                            }
+                                        })))
+                                    }
+                                }
                             } else {
-                                self?.finishPaymentAndClosePaymentViewController(with: .PaymentCancelled, and: nil, and: nil)
+                                self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
                             }
-                        })))
+                        })
                     } else {
-                        // Pre-iOS 13 cannot present the Visa installment UI; fall back to a direct payment.
                         self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
                     }
+                } else {
+                    self.doSavedCardPayment(savedCardUrl: savedCardUrl, savedCardRequest: savedCardRequest, accessToken: accessToken)
                 }
-            })
+            }
         }
     }
-    
+
     private func doSavedCardPayment(savedCardUrl: String, savedCardRequest: SavedCardRequest, accessToken: String) {
         self.transactionService.doSavedCardPayment(
             for: savedCardUrl,
@@ -733,13 +499,14 @@ class PaymentViewController: UIViewController {
                     do {
                         let paymentResponse: PaymentResponse = try JSONDecoder().decode(PaymentResponse.self, from: data)
                         self.handlePaymentResponse(paymentResponse)
-                    } catch _ {
+                    } catch {
+                        os_log("[NISdk] doSavedCardPayment — failed to decode payment response: %{public}@", log: NISdkLogger.payment, type: .error, error.localizedDescription)
                         self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
                     }
                 }
             })
     }
-    
+
     func getPayerIp(onCompletion: @escaping (String?) -> ()) {
         guard let url = order.orderLinks?.payPageLink, let urlHost = URL(string: url)?.host else {
             onCompletion(nil)
@@ -759,66 +526,55 @@ class PaymentViewController: UIViewController {
             }
         })
     }
-    
+
     lazy private var handlePaymentResponse: (PaymentResponse?) -> Void = {
         paymentResponse in
-        print("ApplePay/Payment: handlePaymentResponse called, state: \(paymentResponse?.state ?? "nil (no response)")")
-        self.lastPaymentResponse = paymentResponse
         DispatchQueue.main.async {
             guard let paymentResponse = paymentResponse else {
-                print("ApplePay/Payment: No payment response - finishing with PaymentFailed")
+                os_log("[NISdk] handlePaymentResponse — nil response, treating as failure", log: NISdkLogger.payment, type: .error)
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
                 return
             }
+            os_log("[NISdk] handlePaymentResponse — state: %{public}@", log: NISdkLogger.payment, type: .info, paymentResponse.state ?? "unknown")
             if(paymentResponse.state == "AUTHORISED" || paymentResponse.state == "CAPTURED" || paymentResponse.state == "PURCHASED" || paymentResponse.state == "VERIFIED") {
                 // 5. Close Screen if payment is done
-                print("ApplePay/Payment: Payment successful - state: \(paymentResponse.state ?? "")")
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentSuccess, and: nil, and: nil)
                 return
             }
             if (paymentResponse.state == "POST_AUTH_REVIEW") {
-                print("ApplePay/Payment: Post auth review")
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentPostAuthReview, and: nil, and: nil)
                 return
             }
             if(paymentResponse.state == "AWAIT_3DS") {
-                print("ApplePay/Payment: 3DS required")
+                os_log("[NISdk] handlePaymentResponse — initiating 3DS challenge", log: NISdkLogger.payment, type: .info)
                 self.cardPaymentDelegate?.threeDSChallengeDidBegin?()
                 self.initiateThreeDS(with: paymentResponse)
                 return
             }
             if (paymentResponse.state == "AWAITING_PARTIAL_AUTH_APPROVAL") {
-                print("ApplePay/Payment: Partial auth approval required")
+                os_log("[NISdk] handlePaymentResponse — initiating partial auth", log: NISdkLogger.payment, type: .info)
                 self.cardPaymentDelegate?.partialAuthBegin?()
                 do {
                     let partialAuthArgs = try paymentResponse.toPartialAuthArgs(accessToken: self.accessToken)
                     self.initiatePartialAuth(partialAuthArgs: partialAuthArgs)
                 } catch {
-                    self.paymentError = NIPaymentError(
-                        category: .configuration,
-                        message: "Partial authorisation arguments could not be built: \(error)"
-                    )
-                    self.reportPaymentDidComplete(.InValidRequest)
+                    os_log("[NISdk] handlePaymentResponse — partial auth args invalid: %{public}@", log: NISdkLogger.payment, type: .error, error.localizedDescription)
+                    // Route through the single terminal exit so this result is latched and
+                    // the SDK's own screen is dismissed, like every other outcome.
+                    self.finishPaymentAndClosePaymentViewController(with: .InValidRequest, and: nil, and: nil)
                 }
                 return
             }
             if (paymentResponse.state == "FAILED") {
-                print("ApplePay/Payment: Payment failed - state: FAILED")
                 self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
                 return
             }
-            if (paymentResponse.state.isEmpty) {
-                print("ApplePay/Payment: Payment failed - no state in response (gateway error)")
-                self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
-                return
-            }
-            print("ApplePay/Payment: Unhandled state: \(paymentResponse.state) - finishing with PaymentFailed")
+            os_log("[NISdk] handlePaymentResponse — unhandled state '%{public}@', failing payment", log: NISdkLogger.payment, type: .error, paymentResponse.state)
             self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: nil, and: nil)
         }
     }
-    
+
     private func initiatePartialAuth(partialAuthArgs: PartialAuthArgs) {
-        if #available(iOS 13.0, *) {
         self.transition(to: .renderCardPaymentForm(
             PartialAuthViewController(
                 partialAuthArgs: partialAuthArgs,
@@ -836,9 +592,8 @@ class PaymentViewController: UIViewController {
                 }
             )
         ))
-        }
     }
-    
+
     private func initiateThreeDS(with paymentRepsonse: PaymentResponse) {
         if let acsUrl = paymentRepsonse.threeDSConfig?.acsUrl,
            let acsPaReq = paymentRepsonse.threeDSConfig?.acsPaReq,
@@ -857,12 +612,18 @@ class PaymentViewController: UIViewController {
                                                                     transactionService: self.transactionService,
                                                                     completion: onThreeDSCompletion)
             threeDSTwoViewController.paypageLink = order.orderLinks?.payPageLink ?? ""
+            // Surface a clear, machine-readable reason (e.g. THREE_DS_ACS_LOAD_TIMEOUT)
+            // to the merchant when the SDK terminates the challenge early. The
+            // customer-facing result still arrives via paymentDidComplete(with:).
+            threeDSTwoViewController.onSDKFailure = { [weak self] errorCode in
+                self?.cardPaymentDelegate?.threeDSChallengeDidFail?(withErrorCode: errorCode)
+            }
             self.transition(to: .renderThreeDSChallengeForm(threeDSTwoViewController))
         } else {
             self.finishPaymentAndClosePaymentViewController(with: .PaymentFailed, and: .ThreeDSFailed, and: nil)
         }
     }
-    
+
     lazy private var onThreeDSCompletion: (Bool) -> Void = { [weak self] hasSDKError in
         if(hasSDKError) {
             self?.handlePaymentResponse(nil)
@@ -891,12 +652,12 @@ class PaymentViewController: UIViewController {
                         successfulPayments = paymentResponses.filter({ (paymentAttempt: PaymentResponse) -> Bool in
                             return paymentAttempt.state == "CAPTURED" || paymentAttempt.state == "AUTHORISED" || paymentAttempt.state == "PURCHASED" || paymentAttempt.state == "VERIFIED" || paymentAttempt.state == "POST_AUTH_REVIEW"
                         })
-                        
+
                         awaitThreedsPayments = paymentResponses.filter({ (paymentAttempt: PaymentResponse) -> Bool in
                             return paymentAttempt.state == "AWAIT_3DS"
                         })
                     }
-                    
+
                     if(successfulPayments.count > 0) {
                         self?.handlePaymentResponse(successfulPayments[0])
                     } else if(awaitThreedsPayments.count > 0) {
@@ -906,45 +667,27 @@ class PaymentViewController: UIViewController {
                         self?.handlePaymentResponse(nil)
                     }
                 } catch let error {
+                    os_log("[NISdk] onThreeDSCompletion — failed to decode order response: %{public}@", log: NISdkLogger.payment, type: .error, error.localizedDescription)
                     self?.handlePaymentResponse(nil)
                 }
             }
         })
     }
-    
-    // This is called when payment is done(fail or success) with 3ds(fail or success) or without 3ds
-    /// Single exit point to the merchant. The required callback is always delivered unchanged; the
-    /// optional one carries the cause when there is one, so integrations that never adopt it keep
-    /// working exactly as before.
-    private func reportPaymentDidComplete(_ paymentStatus: PaymentStatus) {
-        // Every exit path funnels through here, so this is the one place that can promise
-        // the merchant a single terminal callback. A second result would contradict the
-        // first and, on the React Native bridge, invoke an already-consumed callback.
-        guard !hasReportedPaymentResult else {
-            print("ApplePay/Payment: Ignoring duplicate payment completion: \(paymentStatus) - a result was already reported")
-            return
-        }
-        hasReportedPaymentResult = true
-        let error = paymentStatus == .PaymentSuccess ? nil : paymentError
-        cardPaymentDelegate?.paymentDidComplete(with: paymentStatus)
-        cardPaymentDelegate?.paymentDidComplete?(with: paymentStatus, error: error)
-    }
 
+    // This is called when payment is done(fail or success) with 3ds(fail or success) or without 3ds
     private func finishPaymentAndClosePaymentViewController(with paymentStatus: PaymentStatus,
                                                             and threeDSStatus: ThreeDSStatus?,
-                                                            and authStatus: AuthorizationStatus?,
-                                                            error: NIPaymentError? = nil) {
-        // Held on the controller because the result screen defers the delegate callback, so the
-        // cause has to survive until whichever exit path actually reports the payment.
-        self.paymentError = error
-        print("ApplePay/Payment: finishPaymentAndClosePaymentViewController - paymentStatus: \(paymentStatus), threeDSStatus: \(String(describing: threeDSStatus)), authStatus: \(String(describing: authStatus)), error: \(error?.description ?? "none")")
+                                                            and authStatus: AuthorizationStatus?) {
+        os_log("[NISdk] finishPayment — status: %{public}@, 3ds: %{public}@, auth: %{public}@",
+               log: NISdkLogger.payment, type: .info,
+               paymentStatus.rawVal,
+               threeDSStatus.map { $0.rawVal } ?? "none",
+               authStatus.map { $0.rawVal } ?? "none")
         DispatchQueue.main.async { // Use the main thread to update any UI
-            // A terminal result is already closing out this payment attempt. Running the
-            // flow again would show a second result screen and dismiss twice.
-            guard !self.hasFinishedPayment else {
-                print("ApplePay/Payment: Ignoring duplicate terminal result: \(paymentStatus)")
-                return
-            }
+            // A terminal result was already delivered for this payment attempt. Reporting a
+            // second one would contradict the first and, on the React Native bridge, invoke
+            // an already-consumed callback.
+            guard !self.hasFinishedPayment else { return }
             self.hasFinishedPayment = true
 
             if let threeDSStatus = threeDSStatus {
@@ -955,53 +698,13 @@ class PaymentViewController: UIViewController {
                 self.cardPaymentDelegate?.authorizationDidComplete?(with: authStatus)
             }
 
-            // Show result screen for success/failure statuses (only if not already on result screen)
-            if paymentStatus == .PaymentSuccess || paymentStatus == .PaymentFailed {
-                if case .renderPaymentResult = self.state {
-                    // Already on result screen, skip
-                } else if #available(iOS 14.0, *) {
-                    self.showPaymentResultScreen(paymentStatus: paymentStatus, threeDSStatus: threeDSStatus, authStatus: authStatus)
-                    return
-                }
-            }
-
             self.closePaymentViewController(completion: {
                 [weak self] in
-                self?.reportPaymentDidComplete(paymentStatus)
+                self?.cardPaymentDelegate?.paymentDidComplete(with: paymentStatus)
             })
         }
     }
 
-    @available(iOS 14.0, *)
-    private func showPaymentResultScreen(paymentStatus: PaymentStatus,
-                                          threeDSStatus: ThreeDSStatus?,
-                                          authStatus: AuthorizationStatus?) {
-        let isSuccess = paymentStatus == .PaymentSuccess
-        let formattedAmount = self.order.amount?.getFormattedAmount()
-        let transactionId = self.lastPaymentResponse?.orderReference ?? self.order.reference ?? ""
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: NISdk.sharedInstance.sdkLanguage)
-        dateFormatter.dateFormat = "dd MMM yyyy, hh:mm a"
-        let dateTime = dateFormatter.string(from: Date())
-
-        let args = PaymentResultArgs(
-            isSuccess: isSuccess,
-            amount: formattedAmount,
-            transactionId: transactionId,
-            dateTime: dateTime,
-            cardProviders: self.order.paymentMethods?.card ?? [],
-            orderItems: self.orderItems
-        )
-
-        let resultVC = PaymentResultViewController(args: args, onDone: { [weak self] in
-            self?.closePaymentViewController(completion: {
-                self?.reportPaymentDidComplete(paymentStatus)
-            })
-        })
-
-        self.transition(to: .renderPaymentResult(resultVC))
-    }
-    
     private func closePaymentViewController(completion: (() -> Void)?) {
         dismiss(animated: true, completion: completion)
     }
@@ -1012,7 +715,6 @@ private extension PaymentViewController {
         case authorizing
         case renderCardPaymentForm(UIViewController)
         case renderThreeDSChallengeForm(UIViewController)
-        case renderPaymentResult(UIViewController)
     }
 
     private func transition(to newState: State) {
@@ -1029,8 +731,7 @@ private extension PaymentViewController {
             return AuthorizationViewController()
 
         case .renderCardPaymentForm(let viewController),
-                .renderThreeDSChallengeForm(let viewController),
-                .renderPaymentResult(let viewController):
+                .renderThreeDSChallengeForm(let viewController):
             return viewController
         }
     }
@@ -1045,13 +746,13 @@ private extension PaymentViewController {
             message: "Cancel Payment Message".localized,
             preferredStyle: .alert
         )
-        
+
         alertController.addAction(UIAlertAction(title: "Cancel Alert".localized, style: .cancel))
         alertController.addAction(UIAlertAction(title: "Cancel Confirm".localized, style: .destructive) { _ in
             self.finishPaymentAndClosePaymentViewController(with: paymentStatus, and: threeDSStatus, and: authStatus)
             self.dismiss(animated: true, completion: nil)
         })
-        
+
         present(alertController, animated: true, completion: nil)
     }
 }

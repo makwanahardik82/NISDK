@@ -12,12 +12,7 @@ import UIKit
 class NameInputVC: UIViewController, UITextFieldDelegate {
     let nameTextField: UITextField = UITextField()
     @objc let onChangeName: onChangeTextClosure
-    /// Fired when the name field resigns first responder.
-    var onEditingDidEnd: (() -> Void)?
-    /// Fired when the name field becomes first responder so the parent can
-    /// clear any stale error while the user is editing.
-    var onEditingDidBegin: (() -> Void)?
-
+    
     init(onChangeText: @escaping onChangeTextClosure) {
         self.onChangeName = onChangeText
         super.init(nibName: nil, bundle: nil)
@@ -37,12 +32,11 @@ class NameInputVC: UIViewController, UITextFieldDelegate {
         nameTextField.alignForCurrentLanguage()
         nameTextField.borderStyle = .none
         nameTextField.keyboardType = .asciiCapable
-        nameTextField.backgroundColor = NISdk.sharedInstance.niSdkColors.inputFieldBackgroundColor
-        nameTextField.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
+        nameTextField.backgroundColor = .clear // show the page colour (payPageBackgroundColor) behind the field
+        nameTextField.textColor = NISdk.sharedInstance.niSdkColors.textFieldTextColor ?? NISdk.sharedInstance.niSdkColors.textFieldLabelColor
         nameTextField.delegate = self
         nameTextField.addTarget(self, action: #selector(onNameChangeCallback), for: .editingChanged)
         nameTextField.setContentHuggingPriority(UILayoutPriority(249), for: .horizontal)
-        nameTextField.accessibilityIdentifier = "sdk_cardinput_field_name"
         
         let label = UILabel()
         label.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
@@ -69,13 +63,5 @@ class NameInputVC: UIViewController, UITextFieldDelegate {
     
     @objc func onNameChangeCallback(textField: UITextField) {
         self.onChangeName(textField)
-    }
-
-    func textFieldDidEndEditing(_ textField: UITextField) {
-        onEditingDidEnd?()
-    }
-
-    func textFieldDidBeginEditing(_ textField: UITextField) {
-        onEditingDidBegin?()
     }
 }

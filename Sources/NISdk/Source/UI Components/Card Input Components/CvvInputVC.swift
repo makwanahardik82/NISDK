@@ -13,12 +13,7 @@ class CvvInputVC: UIViewController, UITextFieldDelegate {
     let cvvTextField: UITextField = UITextField()
     @objc let onChangeCvv: onChangeTextClosure
     let cvv: Cvv
-    /// Fired when the CVV field resigns first responder.
-    var onEditingDidEnd: (() -> Void)?
-    /// Fired when the CVV field becomes first responder so the parent can
-    /// clear any stale error while the user is editing.
-    var onEditingDidBegin: (() -> Void)?
-
+    
     init(onChangeText: @escaping onChangeTextClosure, cvv: Cvv) {
         self.onChangeCvv = onChangeText
         self.cvv = cvv
@@ -40,13 +35,12 @@ class CvvInputVC: UIViewController, UITextFieldDelegate {
         cvvTextField.alignForCurrentLanguage()
         cvvTextField.keyboardType = .asciiCapableNumberPad
         cvvTextField.borderStyle = .none
-        cvvTextField.backgroundColor = NISdk.sharedInstance.niSdkColors.inputFieldBackgroundColor
-        cvvTextField.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
+        cvvTextField.backgroundColor = .clear // show the page colour (payPageBackgroundColor) behind the field
+        cvvTextField.textColor = NISdk.sharedInstance.niSdkColors.textFieldTextColor ?? NISdk.sharedInstance.niSdkColors.textFieldLabelColor
         cvvTextField.delegate = self
         cvvTextField.isSecureTextEntry = true;
         cvvTextField.addTarget(self, action: #selector(onCVVChangeCallback), for: .editingChanged)
         cvvTextField.setContentHuggingPriority(UILayoutPriority(249), for: .horizontal)
-        cvvTextField.accessibilityIdentifier = "sdk_cardinput_field_cvv"
         
         let label = UILabel()
         label.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
@@ -81,13 +75,5 @@ class CvvInputVC: UIViewController, UITextFieldDelegate {
                    replacementString string: String) -> Bool {
         return textField.hasReachedCharacterLimit(for: string, in: range, with: cvv.length) &&
             textField.hasOnlyDigits(string: string)
-    }
-
-    func textFieldDidEndEditing(_ textField: UITextField) {
-        onEditingDidEnd?()
-    }
-
-    func textFieldDidBeginEditing(_ textField: UITextField) {
-        onEditingDidBegin?()
     }
 }

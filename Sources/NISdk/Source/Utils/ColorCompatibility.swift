@@ -2,7 +2,6 @@
 
 import Foundation
 import UIKit
-
 public enum ColorCompatibility {
     public static var label: UIColor {
         if #available(iOS 13, *) {
@@ -147,5 +146,12 @@ public enum ColorCompatibility {
             return .systemGray6
         }
         return UIColor(red: 0.9490196078431372, green: 0.9490196078431372, blue: 0.9686274509803922, alpha: 1.0)
+    }
+    /// `light` in light mode, `dark` in dark mode. Before iOS 13 always `light`.
+    public static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
+        if #available(iOS 13, *) {
+            return UIColor { $0.userInterfaceStyle == .dark ? dark : light }
+        }
+        return light
     }
 }

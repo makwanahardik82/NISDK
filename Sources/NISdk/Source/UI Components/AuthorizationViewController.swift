@@ -13,24 +13,16 @@ class AuthorizationViewController: UIViewController {
     var authorizationLabel: UILabel {
         let authLabel = UILabel()
         authLabel.text = "Authenticating Payment".localized
-        authLabel.textColor = NISdk.sharedInstance.niSdkColors.authorizationViewLabelColor
-        authLabel.accessibilityIdentifier = "sdk_auth_label_status"
         return authLabel
     }
-
+    
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = NISdk.sharedInstance.niSdkColors.authorizationViewBackgroundColor
-
-        let spinner: UIActivityIndicatorView
-        if #available(iOS 13.0, *) {
-            spinner = UIActivityIndicatorView(style: .medium)
-        } else {
-            spinner = UIActivityIndicatorView(style: .white)
-        }
-        spinner.color = NISdk.sharedInstance.niSdkColors.authorizationViewActivityIndicatorColor
+        view.backgroundColor = NISdk.sharedInstance.niSdkColors.payPageBackgroundColor
+        
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = NISdk.sharedInstance.niSdkColors.progressLoaderColor ?? .gray
         spinner.isHidden = false
-        spinner.accessibilityIdentifier = "sdk_auth_spinner_loading"
         spinner.startAnimating()
         
         let vStack = UIStackView(arrangedSubviews: [authorizationLabel, spinner])

@@ -37,6 +37,9 @@ class CardPreviewController: UIViewController {
             return "discoverlogo"
         case .mada?:
             return "madalogo"
+        // Jaywan — UAE domestic card scheme (asset: CardLogos.xcassets/jaywanlogo)
+        case .jaywan?:
+            return "jaywanlogo"
         default:
             return "defaultlogo"
         }
@@ -52,12 +55,7 @@ class CardPreviewController: UIViewController {
     
     override func viewDidLoad() {
         super.viewDidLoad()
-
-        panLabel.accessibilityIdentifier = "sdk_cardpreview_label_pan"
-        cardHolderNameLabel.accessibilityIdentifier = "sdk_cardpreview_label_name"
-        expiryDateLabel.accessibilityIdentifier = "sdk_cardpreview_label_expiry"
-        cardLogo.accessibilityIdentifier = "sdk_cardpreview_image_logo"
-
+        
         let providerLogoView = setupProviderLogoView()
         let panView = setupPanView()
         let nameAndExpiryView = setupNameAndExpiryView()
@@ -72,9 +70,10 @@ class CardPreviewController: UIViewController {
         vStack.layoutMargins = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
         vStack.isLayoutMarginsRelativeArrangement = true
         
-        let stackBackgroundView = UIView()
+        let stackBackgroundView = CardPreviewBackgroundView()
         stackBackgroundView.backgroundColor = NISdk.sharedInstance.niSdkColors.cardPreviewColor
-        stackBackgroundView.layer.borderColor = ColorCompatibility.label.cgColor
+        stackBackgroundView.gradientColors = NISdk.sharedInstance.niSdkColors.cardPreviewGradient
+        stackBackgroundView.borderColor = ColorCompatibility.label
         stackBackgroundView.layer.borderWidth = 1.0
         stackBackgroundView.pinAsBackground(to: vStack)
         stackBackgroundView.layer.cornerRadius = 16
@@ -83,7 +82,15 @@ class CardPreviewController: UIViewController {
     }
     
     func updateCardLogo() {
-        let cardLogoImage = UIImage(named: self.cardProviderLogo, in: Bundle(for: NISdk.self), compatibleWith: nil)
+        // Card logos live in the NISdk resource bundle, not in the bundle that holds the
+        // NISdk class. When the SDK is linked as a static library (e.g. the React Native
+        // app) `Bundle(for: NISdk.self)` is the *app* bundle, and as a framework it is
+        // NISdk.framework — in both cases Assets.car sits one level down in NISdk.bundle,
+        // so the lookup returned nil and no scheme logo was ever shown. getBundle()
+        // resolves the resource bundle the same way font/localization loading does.
+        let cardLogoImage = UIImage(named: self.cardProviderLogo,
+                                    in: NISdk.sharedInstance.getBundle(),
+                                    compatibleWith: nil)
         cardLogo.image = cardLogoImage
     }
     
@@ -217,6 +224,37 @@ class CardPreviewController: UIViewController {
         if let scheme = savedCard.scheme {
             cardProvider = CardProvider(rawValue: scheme)
             updateCardLogo()
+        }
+    }
+}
+
+/// Card preview background: solid `cardPreviewColor`, or a left-to-right gradient when
+/// `cardPreviewStartColor` and `cardPreviewEndColor` are set (as on Android).
+private class CardPreviewBackgroundView: UIView {
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+
+    var gradientColors: [UIColor]? {
+        didSet {
+            let layer = self.layer as! CAGradientLayer
+            layer.colors = gradientColors?.map { $0.cgColor }
+            layer.startPoint = CGPoint(x: 0, y: 0.5)
+            layer.endPoint = CGPoint(x: 1, y: 0.5)
+            // Gradient contents are only clipped to the rounded corners when masked.
+            layer.masksToBounds = gradientColors != nil
+        }
+    }
+
+    var borderColor: UIColor? {
+        didSet { layer.borderColor = borderColor?.cgColor }
+    }
+
+    // CGColors are resolved once; re-resolve them when switching light/dark.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if #available(iOS 13.0, *),
+           traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            layer.borderColor = borderColor?.cgColor
+            (layer as! CAGradientLayer).colors = gradientColors?.map { $0.cgColor }
         }
     }
 }

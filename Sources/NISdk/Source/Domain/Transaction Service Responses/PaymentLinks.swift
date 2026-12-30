@@ -16,19 +16,13 @@ public struct PaymentLinks {
     public let threeDSTwoAuthenticationURL: String?
     public let threeDSTwoChallengeResponseURL: String?
     public let applePayLink: String?
-    public let directApplePayLink: String?
     public let partialAuthAccept: String?
     public let partialAuthDecline: String?
     public let aaniPaymentLink: String?
-    public let aaniQrPaymentLink: String?
-    public let clickToPayLink: String?
-    public let sliceEligibilityCheckLink: String?
-    public let visEligibilityCheckLink: String?
-    public let qpayLink: String?
 }
 
 extension PaymentLinks: Codable {
-
+    
     private enum PaymentLinksCodingKeys: String, CodingKey {
         case paymentLink = "self"
         case cardPaymentLink = "payment:card"
@@ -37,15 +31,9 @@ extension PaymentLinks: Codable {
         case threeDSTwoAuthenticationURL = "cnp:3ds2-authentication"
         case threeDSTwoChallengeResponseURL = "cnp:3ds2-challenge-response"
         case applePayLink = "payment:apple_pay"
-        case directApplePayLink = "payment:direct_apple_pay"
         case partialAuthAccept = "payment:partial-auth-accept"
         case partialAuthDecline = "payment:partial-auth-decline"
         case aaniPaymentLink = "payment:aani"
-        case aaniQrPaymentLink = "payment:aani-qr"
-        case clickToPayLink = "payment:visa_click_to_pay"
-        case sliceEligibilityCheckLink = "payment:slice-eligibility-check"
-        case visEligibilityCheckLink = "payment:vis-eligibility-check"
-        case qpayLink = "payment:qpay"
     }
     
     private enum hrefCodingKeys: String, CodingKey {
@@ -103,13 +91,6 @@ extension PaymentLinks: Codable {
         } catch {
             self.applePayLink = nil
         }
-
-        do {
-            let directApplePayLinkContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .directApplePayLink)
-            directApplePayLink = try directApplePayLinkContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.directApplePayLink = nil
-        }
         
         do {
             let partialAuthAcceptContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .partialAuthAccept)
@@ -130,41 +111,6 @@ extension PaymentLinks: Codable {
             aaniPaymentLink = try aaniPaymentLinkContainer.decodeIfPresent(String.self, forKey: .href)
         } catch {
             self.aaniPaymentLink = nil
-        }
-
-        do {
-            let aaniQrPaymentLinkContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .aaniQrPaymentLink)
-            aaniQrPaymentLink = try aaniQrPaymentLinkContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.aaniQrPaymentLink = nil
-        }
-
-        do {
-            let clickToPayLinkContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .clickToPayLink)
-            clickToPayLink = try clickToPayLinkContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.clickToPayLink = nil
-        }
-
-        do {
-            let sliceEligibilityCheckContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .sliceEligibilityCheckLink)
-            sliceEligibilityCheckLink = try sliceEligibilityCheckContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.sliceEligibilityCheckLink = nil
-        }
-
-        do {
-            let visEligibilityCheckContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .visEligibilityCheckLink)
-            visEligibilityCheckLink = try visEligibilityCheckContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.visEligibilityCheckLink = nil
-        }
-
-        do {
-            let qpayLinkContainer = try paymentLinksContainer.nestedContainer(keyedBy: hrefCodingKeys.self, forKey: .qpayLink)
-            qpayLink = try qpayLinkContainer.decodeIfPresent(String.self, forKey: .href)
-        } catch {
-            self.qpayLink = nil
         }
     }
 }

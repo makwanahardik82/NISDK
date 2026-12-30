@@ -7,7 +7,6 @@
 
 import SwiftUI
 
-@available(iOS 13.0, *)
 struct AaniTimerScreen: View {
     let amountFormatted: String
     let timeString: String
@@ -15,10 +14,10 @@ struct AaniTimerScreen: View {
     var body: some View {
         VStack(alignment: .center, content: {
             
-            AedSymbol.swiftUIText(String.localizedStringWithFormat("aani_paying_amount".localized, amountFormatted), fontSize: 28).font(.title)
+            CurrencySymbol.swiftUIText(String.localizedStringWithFormat("aani_paying_amount".localized, amountFormatted),
+                                       fontSize: UIFont.preferredFont(forTextStyle: .title1).pointSize).font(.title)
                 .multilineTextAlignment(.center)
                 .foregroundColor(/*@START_MENU_TOKEN@*/.blue/*@END_MENU_TOKEN@*/)
-                .accessibilityIdentifier("sdk_aani_label_amount")
             
             Text("aani_tap_notification".localized).font(.caption)
                 .multilineTextAlignment(.center)
@@ -26,7 +25,6 @@ struct AaniTimerScreen: View {
             
             Text(timeString).font(.largeTitle)
                 .multilineTextAlignment(.center)
-                .accessibilityIdentifier("sdk_aani_label_timer")
             Text("aani_note_do_not_close".localized).font(.footnote)
                 .multilineTextAlignment(.center)
                 .padding(.vertical)
@@ -35,7 +33,6 @@ struct AaniTimerScreen: View {
     }
 }
 
-@available(iOS 13.0, *)
 #Preview {
     AaniTimerScreen(amountFormatted: "3000 AED", timeString: "03:12")
 }

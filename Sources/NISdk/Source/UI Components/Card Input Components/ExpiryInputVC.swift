@@ -13,17 +13,9 @@ class ExpiryInputVC: UIViewController, UITextFieldDelegate {
     let monthTextField: UITextField = UITextField()
     let yearTextField: UITextField = UITextField()
     let expiryCharacterLimit = 2
-
+    
     @objc let onChangeMonth: onChangeTextClosure
     @objc let onChangeYear: onChangeTextClosure
-    /// Fired when focus leaves the expiry SECTION (i.e., when neither the
-    /// month nor year field is first responder anymore). Internal focus
-    /// transitions between month → year don't fire this — the user is still
-    /// editing the expiry.
-    var onEditingDidEnd: (() -> Void)?
-    /// Fired when either the month or year field becomes first responder so
-    /// the parent can clear any stale error while the user is editing.
-    var onEditingDidBegin: (() -> Void)?
     
     init(onChangeMonth: @escaping onChangeTextClosure, onChangeYear: @escaping onChangeTextClosure) {
         self.onChangeMonth = onChangeMonth
@@ -40,18 +32,16 @@ class ExpiryInputVC: UIViewController, UITextFieldDelegate {
         
         self.setup(textField: monthTextField, placeholder: "MM".localized, huggingPriority: nil)
         monthTextField.addTarget(self, action: #selector(onMonthChangeCallback), for: .editingChanged)
-        monthTextField.accessibilityIdentifier = "sdk_cardinput_field_expiryMonth"
-
+        
         self.setup(textField: yearTextField, placeholder: "YY".localized, huggingPriority: 249)
         yearTextField.addTarget(self, action: #selector(onYearChangeCallback), for: .editingChanged)
-        yearTextField.accessibilityIdentifier = "sdk_cardinput_field_expiryYear"
         
         let label = UILabel()
         label.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
         label.text = "Expires".localized
         
         let seperatorLabel = UILabel()
-        seperatorLabel.textColor = UIColor(hexString: "#dbdbdc")
+        seperatorLabel.textColor = NISdk.sharedInstance.niSdkColors.payPageDividerColor
         seperatorLabel.text = "/"
         
         let rightHStatch = UIStackView(arrangedSubviews: [monthTextField, seperatorLabel, yearTextField])
@@ -98,8 +88,8 @@ class ExpiryInputVC: UIViewController, UITextFieldDelegate {
         textField.keyboardType = .asciiCapableNumberPad
         textField.text = ""
         textField.borderStyle = UITextField.BorderStyle.none
-        textField.backgroundColor = NISdk.sharedInstance.niSdkColors.inputFieldBackgroundColor
-        textField.textColor = NISdk.sharedInstance.niSdkColors.textFieldLabelColor
+        textField.backgroundColor = .clear // show the page colour (payPageBackgroundColor) behind the field
+        textField.textColor = NISdk.sharedInstance.niSdkColors.textFieldTextColor ?? NISdk.sharedInstance.niSdkColors.textFieldLabelColor
         textField.alignForCurrentLanguage()
         textField.delegate = self
         
@@ -113,22 +103,5 @@ class ExpiryInputVC: UIViewController, UITextFieldDelegate {
                    replacementString string: String) -> Bool {
         return textField.hasReachedCharacterLimit(for: string, in: range, with: expiryCharacterLimit) &&
             textField.hasOnlyDigits(string: string)
-    }
-
-    func textFieldDidEndEditing(_ textField: UITextField) {
-        // Defer one runloop tick so the next first-responder is set, then
-        // skip the validation callback if focus moved to the SIBLING expiry
-        // field (month ↔ year). The user is still entering the expiry.
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if self.monthTextField.isFirstResponder || self.yearTextField.isFirstResponder {
-                return
-            }
-            self.onEditingDidEnd?()
-        }
-    }
-
-    func textFieldDidBeginEditing(_ textField: UITextField) {
-        onEditingDidBegin?()
     }
 }

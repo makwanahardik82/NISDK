@@ -10,9 +10,6 @@ import Foundation
 
 class PaymentRequest: NSObject, Codable {
     var pan: String?
-    /// Indicates the transaction originates from a native app; sent at the same
-    /// level as `pan` in the `/card` payment request body.
-    var deviceChannel: String = "BRW"
     var expiryMonth: String?
     var expiryYear: String?
     var cvv: String?
@@ -28,8 +25,7 @@ class PaymentRequest: NSObject, Codable {
     }
     var payerIp: String?
     var visaRequest: VisaRequest?
-    var sliceRequest: SliceRequest?
-
+    
     override init() {
         pan = nil
         expiryMonth = nil
@@ -37,7 +33,6 @@ class PaymentRequest: NSObject, Codable {
         cvv = nil
         cardHolderName = nil
         visaRequest = nil
-        sliceRequest = nil
     }
     
     init(pan: String, expiryMonth: String, expiryYear: String,
@@ -76,13 +71,11 @@ class PaymentRequest: NSObject, Codable {
     
     enum CodingKeys: String, CodingKey {
         case pan
-        case deviceChannel
         case expiry
         case cvv
         case payerIp
         case cardHolderName = "cardholderName"
         case visaRequest = "vis"
-        case sliceRequest = "slice"
     }
     
     required public init(from decoder: Decoder) throws {
@@ -97,12 +90,10 @@ class PaymentRequest: NSObject, Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(pan, forKey: .pan)
-        try container.encode(deviceChannel, forKey: .deviceChannel)
         try container.encode(cvv, forKey: .cvv)
         try container.encode(cardHolderName, forKey: .cardHolderName)
         try container.encode(expiry, forKey: .expiry)
         try container.encode(payerIp, forKey: .payerIp)
-        try container.encodeIfPresent(visaRequest, forKey: .visaRequest)
-        try container.encodeIfPresent(sliceRequest, forKey: .sliceRequest)
+        try container.encode(visaRequest, forKey: .visaRequest)
     }
 }

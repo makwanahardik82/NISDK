@@ -7,7 +7,6 @@
 
 import SwiftUI
 
-@available(iOS 13.0, *)
 struct PartialAuthView: View {
     @State private var paymentProcessing: Bool = false
     let issuingOrg: String?
@@ -41,7 +40,7 @@ struct PartialAuthView: View {
                 )
             }
             Divider()
-            AedSymbol.swiftUIText(titleText, fontSize: 17)
+            CurrencySymbol.swiftUIText(titleText, fontSize: UIFont.preferredFont(forTextStyle: .headline).pointSize)
                 .font(.headline)
                 .multilineTextAlignment(.center)
                 .padding(.vertical)
@@ -64,7 +63,6 @@ struct PartialAuthView: View {
                     }) {
                         Text("Yes".localized)
                     }
-                    .accessibilityIdentifier("sdk_partialauth_button_accept")
                     .buttonStyle(PaymentButtonStyle(enabled: true))
                     Button(action: {
                         paymentProcessing = true
@@ -72,7 +70,6 @@ struct PartialAuthView: View {
                     }) {
                         Text("Cancel Alert".localized)
                     }
-                    .accessibilityIdentifier("sdk_partialauth_button_decline")
                     .buttonStyle(BorderButtonStyle())
                 }
             }.padding(.vertical)
@@ -80,7 +77,6 @@ struct PartialAuthView: View {
     }
 }
 
-@available(iOS 13.0, *)
 struct BorderButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -94,7 +90,6 @@ struct BorderButtonStyle: ButtonStyle {
     }
 }
 
-@available(iOS 13.0, *)
 #Preview {
     PartialAuthView(
         issuingOrg: "HDBC",

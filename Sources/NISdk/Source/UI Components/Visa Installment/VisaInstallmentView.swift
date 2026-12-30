@@ -1,6 +1,5 @@
 import SwiftUI
 
-@available(iOS 13.0, *)
 struct VisaInstallmentView: View {
     @State private var selectedPlan: InstallmentPlan?
     @State private var paymentProcessing: Bool = false
@@ -68,10 +67,11 @@ struct VisaInstallmentView: View {
                             Text(headerTitle)
                                 .font(.headline)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(amountFormatted)
+                            CurrencySymbol.swiftUIText(amountFormatted, fontSize: UIFont.preferredFont(forTextStyle: .body).pointSize)
                             
                             if plan.frequency != .PayInFull {
-                                Text(String.localizedStringWithFormat("Visa Processing Fee".localized, plan.totalUpFrontFees))
+                                CurrencySymbol.swiftUIText(String.localizedStringWithFormat("Visa Processing Fee".localized, plan.totalUpFrontFees),
+                                                           fontSize: UIFont.preferredFont(forTextStyle: .subheadline).pointSize)
                                     .font(.subheadline)
                                 Text(rateFormatted)
                                     .font(.subheadline)
@@ -85,7 +85,6 @@ struct VisaInstallmentView: View {
                                         }) {
                                             Image(systemName: termsAccepted ? "checkmark.square" : "square")
                                         }.buttonStyle(.borderless)
-                                        .accessibilityIdentifier("sdk_visa_toggle_terms")
                                     } else {
                                         Image(systemName: "square.fill").foregroundColor(.gray)
                                     }
@@ -114,7 +113,6 @@ struct VisaInstallmentView: View {
                                 .stroke(isSelected ? Color.blue : Color.gray, lineWidth: 2)
                         )
                         .padding(2)
-                        .accessibilityIdentifier("sdk_visa_button_plan_\(plan.vPlanId)")
                         .contentShape(Rectangle())
                         .onTapGesture {
                             if (selectedPlan?.vPlanId != plan.vPlanId) {
@@ -145,7 +143,6 @@ struct VisaInstallmentView: View {
                         Text("Make Payment".localized)
                     }
                 }
-                .accessibilityIdentifier("sdk_visa_button_accept")
                 .disabled(!buttonEnable)
                 .buttonStyle(PaymentButtonStyle(enabled: buttonEnable))
                 
@@ -162,7 +159,6 @@ struct VisaInstallmentView: View {
     }
 }
 
-@available(iOS 13.0, *)
 struct ActivityIndicator: UIViewRepresentable {
     
     typealias UIView = UIActivityIndicatorView
@@ -178,7 +174,6 @@ struct ActivityIndicator: UIViewRepresentable {
     }
 }
 
-@available(iOS 13.0, *)
 struct VisaHeaderView: View {
     let cardNumber: String
     var body: some View {
@@ -213,22 +208,21 @@ struct VisaHeaderView: View {
     }
 }
 
-@available(iOS 13.0, *)
 struct PaymentButtonStyle: ButtonStyle {
     let enabled: Bool
-
+    private let colors = NISdk.sharedInstance.niSdkColors
+    
     func makeBody(configuration: Configuration) -> some View {
-        let colors = NISdk.sharedInstance.niSdkColors
         configuration.label
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, maxHeight: 44)
-            .foregroundColor(enabled ? Color(colors.payButtonTitleColor) : Color(colors.payButtonDisabledTitleColor))
-            .background(enabled ? Color(colors.payButtonBackgroundColor) : Color(colors.payButtonDisabledBackgroundColor))
+            .foregroundColor(Color(colors.titleColorForPayButton(enabled: enabled)))
+            .background(Color(enabled ? colors.payButtonBackgroundColor
+                              : colors.payButtonDisabledBackgroundColor ?? .gray))
             .cornerRadius(5)
     }
 }
 
-@available(iOS 13.0, *)
 struct VisaInstallmentView_Previews: PreviewProvider {
     static var previews: some View {
         VisaInstallmentView(plans: [
