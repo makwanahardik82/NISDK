@@ -99,7 +99,7 @@ class CardPaymentViewController: UIViewController {
             // Scope live card-scheme detection (logo) to the outlet's supported cards.
             self.pan.allowedCardProviders = order.paymentMethods?.card.map { Set($0) }
             let payButtonTitle: String = if NISdk.sharedInstance.shouldShowOrderAmount {
-                 String.localizedStringWithFormat("Pay Button Title".localized, orderAmount.getFormattedAmount())
+                 String.localizedStringWithFormat("Pay Now".localized, orderAmount.getFormattedAmount())
             } else {
                 "Pay".localized
             }
